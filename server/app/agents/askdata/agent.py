@@ -12,7 +12,7 @@ AskData Agent 对外 API：会话保证 + SSE 事件流。
 from __future__ import annotations
 
 import logging
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, List, Optional
 
 from app.infra import chat_repo
 
@@ -59,12 +59,13 @@ async def astream_askdata(
     user: dict[str, Any],
     query: str,
     session_id: Optional[str] = None,
+    skill_ids: Optional[List[str]] = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """
     产出 dict: {event, data}，由路由再打包为 SSE。
 
-    实现：确保 askdata 会话后，委托 ``astream_reasoner``，
-    ``force_skills=["askdata"]``，与智能问答 Tab 的会话/技能隔离。
+    实现：确保 askdata 会话后，委托 ``astream_reasoner``；
+    技能完全由前端 ``skill_ids`` 决定。
     """
     from app.agents.reasoner.agent import astream_reasoner
     from app.infra.db import run_in_thread
@@ -91,7 +92,7 @@ async def astream_askdata(
         query=query,
         session_id=sid,
         agent_type=AGENT_TYPE,
-        force_skills=["askdata"],
+        skill_ids=skill_ids,
         skip_ensure=True,
         mode="react",
     ):

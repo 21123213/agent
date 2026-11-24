@@ -26,7 +26,7 @@ celery_app = Celery(
     "agents",
     broker=_s.effective_celery_broker,
     backend=_s.effective_celery_backend,
-    include=["app.agents.rag.tasks"],
+    include=["app.agents.rag.tasks", "app.agents.workspace.tasks"],
 )
 
 celery_app.conf.update(

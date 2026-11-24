@@ -47,11 +47,9 @@ from app.agents.reasoner.param_policy import (
 )
 from app.agents.reasoner.skills import (
     append_skills_to_system,
-    load_and_merge_skills,
-    merge_session_skills,
+    normalize_skill_ids,
 )
 from app.agents.reasoner.skills.registry import SKILL_SPECS, load_skill_markdown
-from app.agents.reasoner.skills.resolve import set_session_skills
 from app.agents.reasoner.state import ReasonerState, empty_budget
 from app.agents.reasoner.tools import build_tools_for_skills
 from app.common.llm_client import (
@@ -128,18 +126,8 @@ def load_context(state: ReasonerState) -> dict:
                 break
 
     with rag_trace.span("load_context", agent="reasoner") as tr:
-        skill_ids = load_and_merge_skills(session_id, query)
-        # 会话绑了知识库 → 强制启用 rag skill（多 skill 可并存，如 travel+rag）
-        if state.get("knowledge_base_id"):
-            skill_ids = merge_session_skills(skill_ids, ["rag"])
-            if session_id:
-                set_session_skills(session_id, skill_ids)
-        # Tab 问数 / 显式 force_skills → 强制 askdata（与 rag 同模式）
-        force = [str(s).strip() for s in (state.get("force_skills") or []) if str(s).strip()]
-        if force:
-            skill_ids = merge_session_skills(skill_ids, force)
-            if session_id:
-                set_session_skills(session_id, skill_ids)
+        # 技能仅由请求体 skill_ids 决定（前端选择），不再关键词匹配 / Redis 粘滞 / Tab 强制
+        skill_ids = normalize_skill_ids(state.get("skill_ids"))
         base = _read_base_system()
         system_text = append_skills_to_system(base, skill_ids)
 
@@ -154,6 +142,47 @@ def load_context(state: ReasonerState) -> dict:
         mem_block = user_memory_mod.format_memories_for_prompt(mem_hits)
         if mem_block:
             system_text = system_text + "\n\n" + mem_block
+
+        # 本轮工作区附件清单（优先于聊天历史里的「行程」等模糊指代）
+        att_ids: List[int] = []
+        for x in state.get("attachment_ids") or []:
+            try:
+                n = int(x)
+                if n > 0:
+                    att_ids.append(n)
+            except (TypeError, ValueError):
+                continue
+        att_preview: List[str] = []
+        if att_ids and "workspace" in skill_ids:
+            try:
+                from app.agents.workspace import service as ws_svc
+
+                rows = ws_svc.list_files(
+                    unit_id=unit_id,
+                    user_id=user_id,
+                    session_id=session_id,
+                    scope="turn",
+                    bound_request_id=str(state.get("ws_request_id") or "") or None,
+                    file_ids=att_ids,
+                )
+                lines = []
+                for r in rows:
+                    att_preview.append(str(r.get("original_filename") or r.get("id")))
+                    lines.append(
+                        f"- id={r.get('id')} name={r.get('original_filename')} "
+                        f"kind={r.get('kind')} extract={r.get('extract_status')}"
+                    )
+                if lines:
+                    system_text = (
+                        system_text
+                        + "\n\n## 本轮用户附件（必须优先依据这些文件；"
+                        "用户说「这个/该行程单」时指下列附件，"
+                        "不要用聊天历史里的其它行程替代）\n"
+                        + "\n".join(lines)
+                        + "\n请先 ws_list(scope=turn) 再 ws_read。"
+                    )
+            except Exception as exc:
+                logger.warning("load_context attachment inject failed: %s", exc)
 
         # 短记忆窗口：Redis 热路径，空则 MySQL + enforce（近 N 轮 + 摘要）
         window: List[Dict[str, Any]] = []
@@ -193,6 +222,8 @@ def load_context(state: ReasonerState) -> dict:
                 "hist_msgs": len(history_msgs),
                 "mem_hits": len(mem_hits),
                 "mem_scenario": mem_scenario,
+                "attachment_ids": att_ids,
+                "attachments": att_preview,
                 "query_preview": rag_trace.truncate_text(query),
                 "note": "load_context 重建干净 messages；不调用 LLM",
             }
@@ -208,6 +239,7 @@ def load_context(state: ReasonerState) -> dict:
             skills=list(skill_ids),
             hist_msgs=len(history_msgs),
             mem_hits=len(mem_hits),
+            attachment_ids=att_ids,
             query_preview=rag_trace.truncate_text(query),
         )
         rag_trace.append_phase(

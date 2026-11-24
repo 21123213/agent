@@ -156,9 +156,9 @@ class Settings(BaseSettings):
     reasoner_rag_search_max: int = 2
     # 同批 / 同层工具最大并行数（ReAct 与 PE 同层共用）
     reasoner_max_parallel_tools: int = 5
-    # Redis checkpointer / skill 粘滞 TTL（秒）
+
+    # checkpointer TTL（秒）
     reasoner_checkpoint_ttl: int = 86400
-    reasoner_skills_ttl: int = 86400
     # 熔断：连续「逻辑调用」失败次数（与 retry 内部 attempt 解耦；env: CIRCUIT_*）
     circuit_failure_threshold: int = 5
     circuit_recovery_timeout_sec: float = 30.0
@@ -174,7 +174,7 @@ class Settings(BaseSettings):
     otel_exporter_otlp_endpoint: str = ""
     otel_service_name: str = "agents-server"
 
-    # ---------- Upload / parse / chunk ----------
+    # ---------- Upload / parse / chunk（知识库入库，与 workspace 分离）----------
     upload_directory: str = "./uploads"
     upload_max_file_size: int = 52428800
     upload_allowed_extensions: str = ".pdf,.txt,.md,.docx"
@@ -187,6 +187,29 @@ class Settings(BaseSettings):
     chunk_overlap_all: bool = False
     hf_endpoint: str = ""
 
+    # ---------- 会话 Workspace（附件桌面；文件系统，非 MinIO/S3）----------
+    # 开发：默认仓库下 ./data/workspace；Docker：挂卷到 /app/data/workspace 并设环境变量。
+    workspace_root: str = "./data/workspace"
+    workspace_ttl_days: int = 7
+    # 单文件 / 单会话 / 单用户配额（字节）
+    workspace_max_file_bytes: int = 52428800  # 50MB
+    workspace_session_max_bytes: int = 209715200  # 200MB
+    workspace_user_max_bytes: int = 1073741824  # 2GB
+    workspace_session_max_files: int = 20
+    # 用量达到该比例时，上传前先尝试 GC 过期对象；仍满则拒绝
+    workspace_soft_gc_ratio: float = 0.85
+    # ws_read：估算 token 超过该值则走 FAST 压缩（可环境变量覆盖）
+    workspace_read_compress_token_threshold: int = 20000
+    # 允许的扩展名（上传 + 写出校验）
+    workspace_allowed_extensions: str = (
+        ".pdf,.docx,.xlsx,.xls,.txt,.md,.csv,.markdown"
+    )
+    # 写出产物允许的扩展名（主模型只能选这些）
+    workspace_write_extensions: str = ".xlsx,.md"
+    # 操作审计：除 MySQL ws_ops 外，是否再写一份 jsonl
+    workspace_ops_jsonl_enabled: bool = True
+    workspace_ops_log_dir: str = "logs/workspace"
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
@@ -198,6 +221,31 @@ class Settings(BaseSettings):
             for e in self.upload_allowed_extensions.split(",")
             if e.strip()
         }
+
+    @property
+    def workspace_allowed_ext_set(self) -> set[str]:
+        return {
+            e.strip().lower()
+            for e in self.workspace_allowed_extensions.split(",")
+            if e.strip()
+        }
+
+    @property
+    def workspace_write_ext_set(self) -> set[str]:
+        return {
+            e.strip().lower()
+            for e in self.workspace_write_extensions.split(",")
+            if e.strip()
+        }
+
+    @property
+    def workspace_root_path(self) -> Path:
+        """解析为绝对路径，避免进程 cwd 变化导致写飞。"""
+        p = Path(self.workspace_root)
+        if not p.is_absolute():
+            # settings 文件在 server/app/；仓库根 = parents[2]
+            p = Path(__file__).resolve().parents[2] / p
+        return p.resolve()
 
     @property
     def effective_celery_broker(self) -> str:

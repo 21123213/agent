@@ -28,6 +28,14 @@ class RagChatStreamRequest(BaseModel):
         "deep",
         description="quick=快速回答(baseline+4万token)；deep=深度思考(full+8万token)",
     )
+    skill_ids: Optional[List[str]] = Field(
+        None,
+        description="本轮启用的技能 id（如 rag/travel/askdata）；由前端选择，服务端不再匹配",
+    )
+    attachment_ids: Optional[List[int]] = Field(
+        None,
+        description="本轮工作区附件 id（发送时绑定；与知识库 file_ids 无关）",
+    )
 
 
 class RagSessionCreate(BaseModel):
@@ -57,6 +65,7 @@ class RagMessageOut(BaseModel):
     content: str
     sources: Optional[List[Any]] = None
     created_at: Optional[datetime] = None
+    metadata: Optional[dict[str, Any]] = None
 
 
 class RagHistoryOut(BaseModel):

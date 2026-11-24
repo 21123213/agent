@@ -23,6 +23,8 @@ def main() -> None:
         "s_unit",
         "s_role",
         "users",
+        "ws_files",
+        "ws_ops",
     ]
     for name in required:
         ok = fetch_one("SHOW TABLES LIKE %s", (name,))

@@ -13,6 +13,24 @@
 # 镜像标签可用环境变量覆盖，默认 main：
 #   set IMAGE_TAG=main
 #   docker compose pull
+#
+# 公共依赖镜像名（短名 = Docker Hub / Quay 官方名）。
+# 闲置机若 pull 报 denied：不要死磕某一个「m.daocloud」前缀（也会 denied），
+# 优先用「开发机 docker save → 拷到闲置机 docker load」见文件头下方说明；
+# 或把下面 image 临时改成你实测能通的代理（如 docker.1ms.run/...）。
+#
+# ghcr.io 业务镜像：agents-web 已能拉说明 GHCR 通；server 需 login 且包存在。
+#
+# --- 离线导入（推荐兜底，开发机执行）---
+# docker pull redis:7-alpine
+# docker pull jaegertracing/all-in-one:1.57
+# docker pull quay.io/coreos/etcd:v3.5.5
+# docker pull milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+# docker pull milvusdb/milvus:v2.4.17
+# docker save -o agents-deps.tar redis:7-alpine jaegertracing/all-in-one:1.57 quay.io/coreos/etcd:v3.5.5 milvusdb/minio:RELEASE.2024-12-18T13-15-44Z milvusdb/milvus:v2.4.17
+# 拷到闲置机后：docker load -i agents-deps.tar
+# 然后再：docker compose pull   # 只补 ghcr 业务镜像
+#           docker compose up -d
 
 name: agents
 
@@ -57,8 +75,9 @@ services:
       timeout: 20s
       retries: 3
 
+  # Docker Hub/quay 的 minio/minio 已不可用；用 Milvus 官方转载镜像（S3 兼容，不影响业务）
   minio:
-    image: minio/minio:RELEASE.2023-03-20T20-16-18Z
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
     restart: unless-stopped
     environment:
       MINIO_ACCESS_KEY: minioadmin
@@ -67,7 +86,7 @@ services:
       - minio_data:/minio_data
     command: minio server /minio_data --console-address ":9001"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      test: ["CMD", "mc", "ready", "local"]
       interval: 30s
       timeout: 20s
       retries: 3
@@ -109,9 +128,11 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
       OTEL_SERVICE_NAME: agents-server
       CORS_ORIGINS: http://localhost:5173,http://localhost:3000,http://localhost,http://127.0.0.1
+      WORKSPACE_ROOT: /app/data/workspace
     volumes:
       - uploads_data:/app/uploads
       - logs_data:/app/logs
+      - workspace_data:/app/data/workspace
     depends_on:
       redis:
         condition: service_healthy
@@ -150,9 +171,11 @@ services:
       MILVUS_PORT: "19530"
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
       OTEL_SERVICE_NAME: agents-worker
+      WORKSPACE_ROOT: /app/data/workspace
     volumes:
       - uploads_data:/app/uploads
       - logs_data:/app/logs
+      - workspace_data:/app/data/workspace
     depends_on:
       redis:
         condition: service_healthy
@@ -177,3 +200,4 @@ volumes:
   milvus_data:
   uploads_data:
   logs_data:
+  workspace_data:

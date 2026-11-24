@@ -140,6 +140,7 @@ async def chat_stream(
             user=current_user,
             query=body.query,
             session_id=body.session_id,
+            skill_ids=body.skill_ids,
         ):
             yield _sse_pack(ev["event"], ev.get("data") or {})
 

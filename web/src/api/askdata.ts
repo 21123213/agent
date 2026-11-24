@@ -66,7 +66,7 @@ export type AskdataSseHandler = (
 
 /** POST /api/askdata/chat/stream */
 export async function streamAskdataChat(
-  body: { query: string; session_id?: string },
+  body: { query: string; session_id?: string; skill_ids?: string[] },
   onEvent: AskdataSseHandler,
   signal?: AbortSignal
 ): Promise<void> {

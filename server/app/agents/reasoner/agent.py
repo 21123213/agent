@@ -4,8 +4,8 @@ Reasoner / 知识库 Agent 对外门面：建会话、跑图、SSE 事件、resu
 分工（2026-11）
 --------------
 - **Eval RAG**：``rag.agent.run_rag`` + ``retrieve_only``（无图、无改写）。
-- **Online**：本模块 LangGraph；绑 ``knowledge_base_id`` 时挂 ``rag_search``（最多 2 次）。
-- 旅游等其它 skill 与 rag 可并存。
+- **Online**：本模块 LangGraph；技能由请求 ``skill_ids`` 决定（前端选择）。
+- 多 skill 可并存（如 rag + travel）。
 
 线程模型：``thread_id`` ≡ ``session_id``（Redis checkpointer）。
 """
@@ -21,8 +21,8 @@ from langgraph.types import Command
 
 from app.agents.rag.memory import user_memory as user_memory_mod
 from app.agents.reasoner.graph import get_compiled_graph
-from app.agents.reasoner.skills import clear_session_skills
 from app.agents.reasoner.checkpoint_redis import get_checkpointer
+from app.agents.reasoner.skills import normalize_skill_ids
 from app.agents.reasoner.state import empty_budget
 from app.common import metrics
 from app.common import tracing as rag_trace
@@ -80,6 +80,53 @@ def ensure_session(
     )
 
 
+async def _persist_error_turn(
+    *,
+    session_id: str,
+    query: str,
+    answer: str,
+    request_id: str,
+    attachment_ids: Optional[List[int]] = None,
+    bound_atts: Optional[List[Dict[str, Any]]] = None,
+    skill_ids: Optional[List[str]] = None,
+) -> None:
+    """超时/异常轮次也写入 MySQL，避免刷新 history 后问答消失。"""
+    pq = (query or "").strip()
+    if not pq:
+        return
+    att_ids = list(attachment_ids or [])
+    atts = list(bound_atts or [])
+    try:
+        await asyncio.to_thread(
+            persist_turn,
+            session_id=session_id,
+            query=pq,
+            answer=(answer or "系统繁忙，请联系管理员").strip(),
+            user_metadata={
+                "request_id": request_id,
+                "attachment_ids": att_ids,
+                "attachments": [
+                    {
+                        "id": r.get("id"),
+                        "original_filename": r.get("original_filename"),
+                    }
+                    for r in atts
+                ],
+            },
+            request_id=request_id,
+            metadata={
+                "request_id": request_id,
+                "status": "error",
+                "skill_ids": list(skill_ids or []),
+                "attachment_ids": att_ids,
+            },
+        )
+    except Exception:
+        logger.exception(
+            "persist error turn failed sid=%s rid=%s", session_id, request_id
+        )
+
+
 def persist_turn(
     *,
     session_id: str,
@@ -87,9 +134,16 @@ def persist_turn(
     answer: str,
     sources: Optional[List[Dict[str, Any]]] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    user_metadata: Optional[Dict[str, Any]] = None,
+    request_id: Optional[str] = None,
 ) -> None:
     """MySQL + Redis 双写一轮；RAG 时 ``sources`` 存检索切片。"""
-    chat_repo.insert_message(session_id=session_id, role="user", content=query)
+    user_mid = chat_repo.insert_message(
+        session_id=session_id,
+        role="user",
+        content=query,
+        metadata=user_metadata,
+    )
     try:
         # 整轮写完再压缩：user 不 enforce，assistant 再 enforce，否则会打两次摘要 LLM
         redis_mgr.save_session_message(
@@ -97,6 +151,20 @@ def persist_turn(
         )
     except Exception as exc:
         logger.warning("redis append user failed: %s", exc)
+
+    # 本轮附件打上 message_id，供历史气泡回放
+    rid = (request_id or "").strip()
+    if rid and user_mid:
+        try:
+            from app.agents.workspace import service as ws_svc
+
+            ws_svc.stamp_turn_message(
+                session_id=session_id,
+                request_id=rid,
+                message_id=int(user_mid),
+            )
+        except Exception as exc:
+            logger.warning("stamp workspace message_id failed: %s", exc)
 
     chat_repo.insert_message(
         session_id=session_id,
@@ -145,16 +213,21 @@ def maybe_enqueue_memory(
 
 
 def clear_session(session_id: str) -> None:
-    """清短记忆 / skills / checkpointer 线程；DB 会话由路由层删除。"""
+    """清短记忆 / checkpointer 线程 / 会话 workspace；DB 会话由路由层删除。"""
     try:
         redis_mgr.clear_session_context(session_id)
     except Exception:
         pass
-    clear_session_skills(session_id)
     try:
         get_checkpointer().delete_thread(session_id)
     except Exception as exc:
         logger.warning("delete checkpoint thread failed: %s", exc)
+    try:
+        from app.api.workspace_router import purge_workspace_for_session
+
+        purge_workspace_for_session(session_id)
+    except Exception as exc:
+        logger.warning("purge workspace failed sid=%s: %s", session_id, exc)
 
 
 def _thread_config(session_id: str) -> dict:
@@ -438,16 +511,18 @@ async def astream_reasoner(
     agent_type: str = "reasoner",
     skip_ensure: bool = False,
     role_id: Optional[int] = None,
-    force_skills: Optional[List[str]] = None,
+    skill_ids: Optional[List[str]] = None,
     answer_mode: str = "deep",
+    attachment_ids: Optional[List[int]] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     """
     异步生成 SSE 事件字典：meta / status / delta / needs_input / done / error。
 
-    - ``knowledge_base_id`` 非空 → 启用 ``rag_search``（本轮最多 2 次），``done.sources`` 带回切片。
+    - ``knowledge_base_id`` 非空 → 供 ``rag_search`` 绑定 KB；是否挂工具由 ``skill_ids`` 决定。
     - ``answer_mode``：``quick`` 快速（baseline 检索 + 4 万 token，ReAct/QUICK 模型）；
       ``deep`` 深度（full 检索 + 8 万 token，ReAct；中间 FAST、收口 DEEP）。
-    - ``force_skills``：强制并入技能（问数 Tab 传 ``["askdata"]``）。
+    - ``skill_ids``：本轮启用技能（前端选择）；不再关键词匹配 / Redis 粘滞 / Tab 强制。
+    - ``attachment_ids``：本轮工作区附件（发送时绑定；与 RAG ``file_ids`` 无关）。
     - ``role_id``：askdata 列权限需要；未传时工具侧按 viewer 兜底。
     - ``resume`` 非空时走 ``Command(resume=...)``。
     - ``skip_ensure=True``：调用方已建好会话（RAG / AskData router）。
@@ -456,9 +531,15 @@ async def astream_reasoner(
 
     request_id = rag_trace.new_request_id()
     t_metrics = __import__("time").perf_counter()
-    forced = [str(s).strip() for s in (force_skills or []) if str(s).strip()]
-    if agent_type == "askdata" and "askdata" not in forced:
-        forced = ["askdata", *forced]
+    skills = normalize_skill_ids(skill_ids)
+    att_ids: List[int] = []
+    for x in attachment_ids or []:
+        try:
+            n = int(x)
+            if n > 0:
+                att_ids.append(n)
+        except (TypeError, ValueError):
+            continue
     am = (answer_mode or "deep").strip().lower()
     if am not in ("quick", "deep"):
         am = "deep"
@@ -471,7 +552,7 @@ async def astream_reasoner(
     pipeline = (
         "rag_agent"
         if knowledge_base_id
-        else ("askdata" if "askdata" in forced else "reasoner")
+        else ("askdata" if "askdata" in skills else "reasoner")
     )
 
     try:
@@ -511,6 +592,25 @@ async def astream_reasoner(
     _rag_ctx._ctx.set(None)
     _ask_ctx._ctx.set(None)
 
+    # 发送时绑定本轮附件；清掉同会话其它未发送暂存
+    bound_atts: List[Dict[str, Any]] = []
+    if att_ids and not resume:
+        try:
+            from app.agents.workspace import service as ws_svc
+
+            bound_atts = await asyncio.to_thread(
+                ws_svc.bind_turn_attachments,
+                unit_id=unit_id,
+                user_id=user_id,
+                session_id=sid,
+                file_ids=att_ids,
+                request_id=request_id,
+                purge_other_pending=True,
+            )
+            att_ids = [int(r["id"]) for r in bound_atts]
+        except Exception as exc:
+            logger.warning("bind turn attachments failed: %s", exc)
+
     with rag_trace.rag_request(
         user_id=user_id, session_id=sid, request_id=request_id, pipeline=pipeline
     ):
@@ -534,10 +634,47 @@ async def astream_reasoner(
                 "request_id": request_id,
                 "knowledge_base_id": kb_id,
                 "agent_type": agent_type,
-                "force_skills": forced,
+                "skill_ids": skills,
+                "attachment_ids": att_ids,
                 "cache_hit": False,
             },
         }
+
+        # 本轮附件未抽完则异步等待（不阻塞上传；仅推迟进图），最长约 120s
+        if att_ids and not resume:
+            from app.agents.workspace import service as ws_svc
+
+            yield {
+                "event": "status",
+                "data": {"phase": "waiting_extract", "tools": []},
+            }
+            wait_deadline = __import__("time").monotonic() + 120.0
+            while True:
+                snap = await asyncio.to_thread(
+                    ws_svc.attachment_extract_snapshot,
+                    unit_id=unit_id,
+                    user_id=user_id,
+                    session_id=sid,
+                    file_ids=att_ids,
+                )
+                if snap.get("ready"):
+                    break
+                if __import__("time").monotonic() >= wait_deadline:
+                    logger.warning(
+                        "attachment extract wait timeout sid=%s pending=%s",
+                        sid,
+                        snap.get("pending"),
+                    )
+                    break
+                yield {
+                    "event": "status",
+                    "data": {
+                        "phase": "waiting_extract",
+                        "pending": len(snap.get("pending") or []),
+                        "failed": len(snap.get("failed") or []),
+                    },
+                }
+                await asyncio.sleep(1.5)
 
         user_query_for_persist = (query or "").strip()
         try:
@@ -564,12 +701,6 @@ async def astream_reasoner(
                     user_input=user_query_for_persist,
                     status="running",
                 )
-                init_skills: List[str] = []
-                if kb_id:
-                    init_skills.append("rag")
-                for s in forced:
-                    if s not in init_skills:
-                        init_skills.append(s)
                 # 新轮：先清掉同 thread 上轮 tool 轨迹；resume 走 Command，不经此分支。
                 # 干净 System+短记忆+Human 由 load_context 重建。
                 graph_input = {
@@ -588,10 +719,11 @@ async def astream_reasoner(
                     "file_ids": file_ids,
                     "vector_weight": vector_weight,
                     "bm25_weight": bm25_weight,
+                    "attachment_ids": att_ids,
+                    "ws_request_id": request_id,
                     "rag_chunk_hits": [],
                     "budget": empty_budget(),
-                    "skill_ids": init_skills,
-                    "force_skills": forced,
+                    "skill_ids": skills,
                     "step": 0,
                     "plan_round": 0,
                     "force_final": False,
@@ -702,9 +834,24 @@ async def astream_reasoner(
                         query=persist_query,
                         answer=answer,
                         sources=sources or None,
+                        user_metadata={
+                            "request_id": request_id,
+                            "attachment_ids": att_ids,
+                            "attachments": [
+                                {
+                                    "id": r.get("id"),
+                                    "original_filename": r.get(
+                                        "original_filename"
+                                    ),
+                                }
+                                for r in bound_atts
+                            ],
+                        },
+                        request_id=request_id,
                         metadata={
                             "request_id": request_id,
                             "skill_ids": skill_ids,
+                            "attachment_ids": att_ids,
                             "rag_search_calls": int(
                                 (result or {}).get("budget", {}).get(
                                     "rag_search_calls"
@@ -750,3 +897,28 @@ async def astream_reasoner(
                 "event": "error",
                 "data": {"message": public_msg, "session_id": sid},
             }
+            # 失败也落库：否则前端刷新/重拉 history 时本轮问答会整段消失
+            await _persist_error_turn(
+                session_id=sid,
+                query=user_query_for_persist or query or "",
+                answer=public_msg,
+                request_id=request_id,
+                attachment_ids=att_ids,
+                bound_atts=bound_atts,
+                skill_ids=skills,
+            )
+        except asyncio.CancelledError:
+            # 客户端超时 abort / 断连：CancelledError 不是 Exception，须单独落库
+            cancel_msg = "请求超时或已取消"
+            rag_trace.set_run_meta(status="error", error="CancelledError")
+            metrics.incr("reasoner_requests_total", status="cancelled")
+            await _persist_error_turn(
+                session_id=sid,
+                query=user_query_for_persist or query or "",
+                answer=cancel_msg,
+                request_id=request_id,
+                attachment_ids=att_ids,
+                bound_atts=bound_atts,
+                skill_ids=skills,
+            )
+            raise

@@ -26,7 +26,20 @@ class ReasonerChatStreamRequest(BaseModel):
         "deep",
         description="quick=4万token；deep=8万token（绑 KB 时 quick 走 baseline 检索）",
     )
+    skill_ids: Optional[List[str]] = Field(
+        None,
+        description="本轮启用的技能 id；由前端选择",
+    )
+    attachment_ids: Optional[List[int]] = Field(
+        None,
+        description="本轮工作区附件 id（发送时绑定；与知识库 file_ids 无关）",
+    )
     resume: Optional[ReasonerResumeBody] = None
+
+
+class ReasonerSkillOut(BaseModel):
+    id: str
+    title: str = ""
 
 
 class ReasonerSessionCreate(BaseModel):
@@ -47,6 +60,7 @@ class ReasonerMessageOut(BaseModel):
     role: str
     content: str
     created_at: Optional[datetime] = None
+    metadata: Optional[dict[str, Any]] = None
 
 
 class ReasonerHistoryOut(BaseModel):

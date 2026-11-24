@@ -13,11 +13,20 @@ from app.api.kb_router import router as kb_router
 from app.api.rag_router import router as rag_router
 from app.api.reasoner_router import router as reasoner_router
 from app.api.stub_router import router as stub_router
+from app.api.workspace_router import router as workspace_router
 from app.common.observability import bootstrap_observability
 from app.settings import get_settings
 
 settings = get_settings()
 bootstrap_observability()
+
+# 会话 workspace 表（开发机未跑 SQL 时兜底；失败仅打日志）
+try:
+    from app.agents.workspace import ensure_workspace_schema
+
+    ensure_workspace_schema()
+except Exception:
+    pass
 
 # 轮询接口不刷 access 日志（仍正常处理请求）
 _QUIET_ACCESS_SUBSTR = (
@@ -67,8 +76,9 @@ app.include_router(files_router)
 app.include_router(rag_router)
 app.include_router(reasoner_router)
 app.include_router(askdata_router)
+app.include_router(workspace_router)
 app.include_router(admin_router)
-# 未实现：旧 /api/chat、/api/agent 仍 501；新业务走 /api/rag、/api/reasoner、/api/askdata
+# 未实现：旧 /api/chat、/api/agent 仍 501；新业务走 /api/rag、/api/reasoner、/api/askdata、/api/workspace
 app.include_router(stub_router)
 
 

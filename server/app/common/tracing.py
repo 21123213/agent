@@ -51,7 +51,8 @@ _artifacts_saved: ContextVar[bool] = ContextVar("rag_artifacts_saved", default=F
 
 _otel_ready = False
 _tracer = None
-_ARTIFACT_PIPELINES = frozenset({"reasoner", "askdata"})
+# astream_reasoner 在绑 KB 时 pipeline=rag_agent；漏掉则只有 workspace jsonl、无 transcript
+_ARTIFACT_PIPELINES = frozenset({"reasoner", "askdata", "rag_agent"})
 
 
 def _enabled() -> bool:

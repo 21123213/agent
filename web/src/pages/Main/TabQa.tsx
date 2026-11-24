@@ -79,13 +79,26 @@ import {
   type RagSession,
   type RagSource,
 } from "@/api/rag";
+import {
+  deleteWorkspaceFile,
+  downloadWorkspaceFile,
+  listWorkspaceFiles,
+  uploadWorkspaceFiles,
+  waitPendingExtractReady,
+  type WorkspaceFile,
+} from "@/api/workspace";
+import SkillPicker from "@/components/SkillPicker";
 import FileDetailView from "./FileDetailView";
 
 const { TextArea } = Input;
 const { Text, Title } = Typography;
 
+const QA_LOCKED_SKILLS = ["rag"];
+
 const ALLOWED = [".pdf", ".txt", ".md", ".docx"];
 const KB_STORAGE_KEY = "agents_current_kb_id";
+
+type UiAttachment = { id: number; original_filename: string };
 
 type UiMessage = {
   role: string;
@@ -95,6 +108,7 @@ type UiMessage = {
   sources?: RagSource[] | null;
   cacheHit?: boolean;
   streaming?: boolean;
+  attachments?: UiAttachment[];
 };
 
 function extOf(name: string) {
@@ -115,11 +129,21 @@ function statusTag(status?: string | null) {
 }
 
 function historyToUi(messages: RagMessage[]): UiMessage[] {
-  return messages.map((m) => ({
-    role: m.role,
-    content: m.content,
-    sources: m.sources || null,
-  }));
+  return messages.map((m) => {
+    const meta = m.metadata || {};
+    const rawAtt =
+      (meta.attachments as UiAttachment[] | undefined) ||
+      ((meta.attachment_ids as number[] | undefined) || []).map((id) => ({
+        id,
+        original_filename: `附件 #${id}`,
+      }));
+    return {
+      role: m.role,
+      content: m.content,
+      sources: m.sources || null,
+      attachments: m.role === "user" && rawAtt.length ? rawAtt : undefined,
+    };
+  });
 }
 
 export default function TabQa() {
@@ -141,6 +165,10 @@ export default function TabQa() {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<UiMessage[]>([]);
   const [input, setInput] = useState("");
+  const [skillIds, setSkillIds] = useState<string[]>(() => [...QA_LOCKED_SKILLS]);
+  /** 会话级「文件工作区」附件（与左侧知识库入库上传分离） */
+  const [wsFiles, setWsFiles] = useState<WorkspaceFile[]>([]);
+  const [wsUploading, setWsUploading] = useState(false);
   /** 当前正在查看的会话是否在流式中（其它会话可并行跑，不互相 abort） */
   const [sending, setSending] = useState(false);
   const [phase, setPhase] = useState<string | null>(null);
@@ -371,6 +399,120 @@ export default function TabQa() {
     }
   };
 
+  // ---- 会话工作区附件（勾选「文件工作区」技能后可用；不入库向量）----
+
+  const reloadWsFiles = async (sid: string | null) => {
+    if (!sid || !skillIds.includes("workspace")) {
+      setWsFiles([]);
+      return;
+    }
+    try {
+      const res = await listWorkspaceFiles(sid, "pending");
+      setWsFiles(res.files || []);
+      return res.files || [];
+    } catch {
+      setWsFiles([]);
+      return [] as WorkspaceFile[];
+    }
+  };
+
+  /** 抽取常需十余秒；仅 2s/6s 各刷一次会卡在 pending。未完成则继续轮询。 */
+  const pollWsUntilSettled = async (sid: string) => {
+    await waitWsExtractReady(sid, 90_000);
+  };
+
+  /** 发送前等待本轮附件抽取完成（异步轮询，不阻塞上传接口） */
+  const waitWsExtractReady = async (sid: string, maxMs = 120_000) => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < maxMs) {
+      const files = await reloadWsFiles(sid);
+      const busy = (files || []).some(
+        (f) =>
+          f.kind !== "out" &&
+          f.extract_status !== "ready" &&
+          f.extract_status !== "failed" &&
+          f.extract_status !== "skipped"
+      );
+      if (!busy) return true;
+      await new Promise((r) => window.setTimeout(r, 1500));
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    void reloadWsFiles(sessionId);
+    // skillIds / sessionId 变化时刷新清单
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, skillIds.join(",")]);
+
+  const ensureSessionForWs = async (): Promise<string | null> => {
+    if (sessionId) return sessionId;
+    if (kbId == null) {
+      message.warning("请先选择知识库并新建会话");
+      return null;
+    }
+    try {
+      const s = await createRagSession({ knowledge_base_id: kbId });
+      saveRagSessionId(kbId, s.session_id);
+      const welcome: UiMessage[] = s.welcome_hint
+        ? [{ role: "assistant", content: s.welcome_hint }]
+        : [];
+      messagesBySessionRef.current[s.session_id] = welcome;
+      setSessionId(s.session_id);
+      setMessages(welcome);
+      const list = await listRagSessions(kbId);
+      setSessions(list);
+      return s.session_id;
+    } catch {
+      return null;
+    }
+  };
+
+  const handleWsUpload: UploadProps["customRequest"] = async (options) => {
+    const { file, onSuccess, onError } = options;
+    const sid = await ensureSessionForWs();
+    if (!sid) {
+      onError?.(new Error("no session") as Error);
+      return;
+    }
+    setWsUploading(true);
+    try {
+      const raw = file as File;
+      const res = await uploadWorkspaceFiles(sid, [raw]);
+      const item = res.items?.[0];
+      if (item && !item.ok) {
+        message.error(item.error || "上传失败");
+        onError?.(new Error(item.error || "upload failed") as Error);
+      } else {
+        message.success(`已加入本轮附件：${raw.name}（抽取中）`);
+        onSuccess?.(res);
+        await reloadWsFiles(sid);
+        void pollWsUntilSettled(sid);
+      }
+    } catch (e) {
+      onError?.(e as Error);
+    } finally {
+      setWsUploading(false);
+    }
+  };
+
+  const wsUploadProps: UploadProps = {
+    multiple: true,
+    showUploadList: false,
+    accept: ".pdf,.docx,.xlsx,.xls,.txt,.md,.csv,.markdown",
+    customRequest: handleWsUpload,
+  };
+
+  const handleRemoveWsFile = async (fileId: number) => {
+    if (!sessionId) return;
+    try {
+      await deleteWorkspaceFile(sessionId, fileId);
+      setWsFiles((prev) => prev.filter((f) => f.id !== fileId));
+    } catch {
+      /* interceptor */
+    }
+  };
+
   // ---- 会话操作 ----
 
   const handleNewSession = async () => {
@@ -488,6 +630,27 @@ export default function TabQa() {
     const viewSid = sessionId;
     if (viewSid && streamingIdsRef.current.has(viewSid)) return;
 
+    const turnAttachments: UiAttachment[] = wsFiles.map((f) => ({
+      id: f.id,
+      original_filename: f.original_filename,
+    }));
+    const attachmentIds = turnAttachments.map((a) => a.id);
+
+    const needExtractWait =
+      skillIds.includes("workspace") &&
+      !!viewSid &&
+      wsFiles.some(
+        (f) =>
+          f.kind !== "out" &&
+          f.extract_status !== "ready" &&
+          f.extract_status !== "failed" &&
+          f.extract_status !== "skipped"
+      );
+    if (needExtractWait && viewSid) {
+      setPhase("waiting_extract");
+      await waitWsExtractReady(viewSid, 120_000);
+    }
+
     setInput("");
     setPhase("retrieving");
     const baseMsgs = viewSid
@@ -495,9 +658,14 @@ export default function TabQa() {
       : messages;
     const seed: UiMessage[] = [
       ...baseMsgs,
-      { role: "user", content: q },
+      {
+        role: "user",
+        content: q,
+        attachments: turnAttachments.length ? turnAttachments : undefined,
+      },
       { role: "assistant", content: "", streaming: true },
     ];
+    setWsFiles([]);
     let ownerSid = viewSid || `__pending_${Date.now()}`;
     messagesBySessionRef.current[ownerSid] = seed;
     setMessages(seed);
@@ -509,6 +677,10 @@ export default function TabQa() {
     let cacheHit = false;
     const viewingOwner = () => sessionIdRef.current === ownerSid;
 
+    const skills = Array.from(
+      new Set([...QA_LOCKED_SKILLS, ...skillIds.filter(Boolean)])
+    );
+    try {
     await sendRagQueryStream(
       {
         query: q,
@@ -517,6 +689,8 @@ export default function TabQa() {
         answer_mode: answerMode,
         vector_weight: vectorWeight,
         bm25_weight: Math.round((1 - vectorWeight) * 100) / 100,
+        skill_ids: skills,
+        attachment_ids: attachmentIds.length ? attachmentIds : undefined,
       },
       {
         onMeta: (data) => {
@@ -538,6 +712,20 @@ export default function TabQa() {
               setSessionId(ownerSid);
               saveRagSessionId(kbId, ownerSid);
             }
+            // 隐式建会话后立刻塞进下拉，避免选中态只剩 UUID
+            setSessions((prev) => {
+              if (prev.some((s) => s.session_id === ownerSid)) return prev;
+              const title = (q || "新会话").slice(0, 30) || "新会话";
+              return [
+                {
+                  session_id: ownerSid,
+                  title,
+                  knowledge_base_id: kbId,
+                  status: "active",
+                },
+                ...prev,
+              ];
+            });
           }
           if (data.cache_hit) cacheHit = true;
         },
@@ -606,6 +794,7 @@ export default function TabQa() {
             setPhaseTools([]);
           }
           void listRagSessions(kbId).then(setSessions).catch(() => undefined);
+          if (doneSid) void reloadWsFiles(doneSid);
         },
         onError: (msg) => {
           const shown = userFacingError(msg);
@@ -631,11 +820,29 @@ export default function TabQa() {
       },
       ac.signal,
     );
-
-    markStreaming(ownerSid, false);
-    if (viewingOwner()) {
-      setPhase(null);
-      setPhaseTools([]);
+    } catch (e: unknown) {
+      const shown = userFacingError(
+        (e as Error)?.message || "请求失败"
+      );
+      if (viewingOwner()) message.error(shown);
+      patchSessionMessages(ownerSid, (prev) => {
+        const next = [...prev];
+        const last = next[next.length - 1];
+        if (last?.role === "assistant" && last.streaming) {
+          next[next.length - 1] = {
+            role: "assistant",
+            content: last.content || shown,
+            streaming: false,
+          };
+        }
+        return next;
+      });
+    } finally {
+      markStreaming(ownerSid, false);
+      if (viewingOwner()) {
+        setPhase(null);
+        setPhaseTools([]);
+      }
     }
   };
 
@@ -848,7 +1055,7 @@ export default function TabQa() {
             </Space>
           </div>
 
-          {/* 会话选择 */}
+          {/* 会话选择：选中态用 title 兜底，避免 value∉options 时整段 UUID */}
           <Select
             style={{ width: "100%" }}
             placeholder={kbId ? "选择或新建会话" : "请先选择知识库"}
@@ -858,6 +1065,14 @@ export default function TabQa() {
               value: s.session_id,
               label: s.title || s.session_id.slice(0, 8),
             }))}
+            labelRender={(props) => {
+              const sid = String(props.value ?? "");
+              const hit = sessions.find((s) => s.session_id === sid);
+              if (hit?.title) return hit.title;
+              const lab = props.label;
+              if (typeof lab === "string" && lab && lab !== sid) return lab;
+              return sid ? sid.slice(0, 8) : "";
+            }}
             onChange={(v) => void handleSelectSession(v)}
             optionRender={(option) => (
               <div
@@ -1001,7 +1216,33 @@ export default function TabQa() {
                         <ChatMarkdown content={m.content} />
                       )
                     ) : (
-                      <span style={{ whiteSpace: "pre-wrap" }}>{m.content}</span>
+                      <>
+                        {m.attachments && m.attachments.length > 0 ? (
+                          <div style={{ marginBottom: 6 }}>
+                            {m.attachments.map((a) => (
+                              <Tag
+                                key={a.id}
+                                color="cyan"
+                                style={{
+                                  marginBottom: 4,
+                                  cursor: sessionId ? "pointer" : "default",
+                                }}
+                                onClick={() => {
+                                  if (!sessionId) return;
+                                  void downloadWorkspaceFile(
+                                    sessionId,
+                                    a.id,
+                                    a.original_filename
+                                  );
+                                }}
+                              >
+                                {a.original_filename}
+                              </Tag>
+                            ))}
+                          </div>
+                        ) : null}
+                        <span style={{ whiteSpace: "pre-wrap" }}>{m.content}</span>
+                      </>
                     )}
                   </div>
                   {!!m.sources?.length && (
@@ -1025,10 +1266,82 @@ export default function TabQa() {
             <div ref={chatEndRef} />
           </div>
 
+          <SkillPicker
+            value={skillIds}
+            onChange={setSkillIds}
+            lockedIds={QA_LOCKED_SKILLS}
+            disabled={sending}
+          />
+
+          {skillIds.includes("workspace") ? (
+            <div style={{ marginBottom: 8 }}>
+              <Space wrap size={[8, 8]}>
+                <Upload
+                  {...wsUploadProps}
+                  disabled={wsUploading || sending || kbId == null}
+                >
+                  <Button
+                    icon={<UploadOutlined />}
+                    loading={wsUploading}
+                    disabled={kbId == null}
+                  >
+                    本轮附件
+                  </Button>
+                </Upload>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  随本条消息发送；不入库。与左侧知识库上传不同
+                </Text>
+              </Space>
+              {wsFiles.length > 0 ? (
+                <div style={{ marginTop: 6 }}>
+                  {wsFiles.map((f) => (
+                    <Tag
+                      key={f.id}
+                      closable={!sending}
+                      onClose={(e) => {
+                        e.preventDefault();
+                        void handleRemoveWsFile(f.id);
+                      }}
+                      color={
+                        f.extract_status === "ready"
+                          ? "success"
+                          : f.extract_status === "failed"
+                            ? "error"
+                            : "processing"
+                      }
+                      style={{ marginBottom: 4, cursor: "pointer" }}
+                      title="点击下载"
+                      onClick={() => {
+                        if (!sessionId) return;
+                        void downloadWorkspaceFile(
+                          sessionId,
+                          f.id,
+                          f.original_filename
+                        );
+                      }}
+                    >
+                      {f.original_filename}
+                      {f.kind === "out" ? " (产物)" : ""}
+                      {f.extract_status && f.kind !== "out"
+                        ? ` · ${f.extract_status}`
+                        : ""}
+                    </Tag>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           <Space.Compact style={{ width: "100%" }}>
             <TextArea
               rows={2}
-              placeholder={kbId ? "输入问题，Enter 发送（Shift+Enter 换行）" : "请先选择知识库"}
+              placeholder={
+                kbId
+                  ? skillIds.includes("workspace")
+                    ? "先上传本轮附件再提问，Enter 发送（Shift+Enter 换行）"
+                    : "输入问题，Enter 发送（Shift+Enter 换行）"
+                  : "请先选择知识库"
+              }
               value={input}
               disabled={kbId == null || sending}
               style={{ resize: "none" }}

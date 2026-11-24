@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 
 from app.agents.reasoner import agent as reasoner_agent
+from app.agents.reasoner.skills import list_skill_catalog
 from app.api.schemas_reasoner import (
     MessageResponse,
     ReasonerChatStreamRequest,
@@ -22,6 +23,7 @@ from app.api.schemas_reasoner import (
     ReasonerMessageOut,
     ReasonerSessionCreate,
     ReasonerSessionOut,
+    ReasonerSkillOut,
 )
 from app.common.security import get_current_user
 from app.infra import chat_repo
@@ -41,6 +43,13 @@ SSE_HEADERS = {
 def _sse_pack(event: str, data: dict) -> str:
     """SSE 帧：event + data JSON。"""
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.get("/skills", response_model=list[ReasonerSkillOut])
+async def list_skills(current_user: dict = Depends(get_current_user)):
+    """技能目录：供聊天框多选（id + title）。"""
+    _ = current_user
+    return [ReasonerSkillOut(**item) for item in list_skill_catalog()]
 
 
 @router.get("/sessions", response_model=list[ReasonerSessionOut])
@@ -122,6 +131,9 @@ async def history(
                     role=m["role"],
                     content=m.get("content") or "",
                     created_at=m.get("created_at"),
+                    metadata=m.get("metadata")
+                    if isinstance(m.get("metadata"), dict)
+                    else None,
                 )
                 for m in msgs
             ],
@@ -167,6 +179,8 @@ async def chat_stream(
             mode=body.mode,
             resume=resume_dict,
             answer_mode=body.answer_mode or "deep",
+            skill_ids=body.skill_ids,
+            attachment_ids=body.attachment_ids,
         ):
             yield _sse_pack(ev["event"], ev.get("data") or {})
             if ev.get("event") in ("status", "progress"):

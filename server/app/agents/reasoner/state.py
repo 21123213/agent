@@ -5,7 +5,7 @@ Reasoner LangGraph 状态定义。
 ----
 - ``messages``：LangChain 消息列表（含 tool_calls / ToolMessage），供 ReAct + ToolNode。
 - ``mode``：``react`` | ``plan_execute``。
-- ``skill_ids``：本轮启用的技能；由 resolve + Redis 粘滞合并。
+- ``skill_ids``：本轮启用的技能；由前端选择后经请求体传入。
 - ``budget``：软/硬 token 闸与工具配额累计。
 - ``pending_user_fields``：若判定为 user_required，ask_user 节点 interrupt 前写入。
 - 其它字段供 PE / 可观测 / 持久化使用。
@@ -52,8 +52,6 @@ class ReasonerState(TypedDict, total=False):
     messages: Annotated[Sequence[BaseMessage], add_messages]
     mode: Literal["react", "plan_execute"]
     skill_ids: list[str]
-    # 强制启用的技能（如 Tab 问数 → ["askdata"]），load_context 会并入 skill_ids
-    force_skills: list[str]
     # 会话 / 租户 / 角色（askdata 工具需要 role_id 做列权限）
     session_id: str
     user_id: int
@@ -68,6 +66,10 @@ class ReasonerState(TypedDict, total=False):
     file_ids: Optional[list[int]]
     vector_weight: Optional[float]
     bm25_weight: Optional[float]
+    # 本轮工作区附件（与 RAG file_ids 无关）；发送时绑定
+    attachment_ids: Optional[list[int]]
+    # 本轮业务 request_id（供 ws_* 默认 scope=turn）
+    ws_request_id: Optional[str]
     # 本轮 rag_search 累积的完整切片（落库 sources）
     rag_chunk_hits: list[dict[str, Any]]
     # 预算

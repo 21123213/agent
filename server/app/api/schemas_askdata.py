@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -41,3 +41,7 @@ class AskdataHistoryOut(BaseModel):
 class AskdataChatStreamRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
     session_id: Optional[str] = None
+    skill_ids: Optional[List[str]] = Field(
+        None,
+        description="本轮启用的技能 id；由前端选择，服务端不再匹配/强制",
+    )

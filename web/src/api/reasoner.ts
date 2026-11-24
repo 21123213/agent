@@ -19,6 +19,12 @@ export interface ReasonerMessage {
   role: string;
   content: string;
   created_at?: string;
+  metadata?: {
+    attachment_ids?: number[];
+    attachments?: { id?: number; original_filename?: string }[];
+    request_id?: string;
+    [k: string]: unknown;
+  } | null;
 }
 
 const token = () => localStorage.getItem("access_token") || "";
@@ -53,6 +59,8 @@ export async function streamReasonerChat(
     query: string;
     session_id?: string;
     mode: ReasonerMode;
+    skill_ids?: string[];
+    attachment_ids?: number[];
     resume?: { resume_token?: string; answers: string };
   },
   onEvent: ReasonerSseHandler,

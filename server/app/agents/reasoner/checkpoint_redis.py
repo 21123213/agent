@@ -415,7 +415,7 @@ def get_checkpointer() -> RedisCheckpointSaver:
             # 探活：与业务 redis 同一 host；失败直接抛
             if not redis_mgr.redis_available():
                 raise RuntimeError(
-                    "Reasoner 需要 Redis（checkpointer / skill 粘滞）；"
+                    "Reasoner 需要 Redis（checkpointer）；"
                     "请启动 Redis 并检查 REDIS_* 配置"
                 )
             _saver = RedisCheckpointSaver()

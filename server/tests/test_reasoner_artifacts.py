@@ -11,6 +11,37 @@ from app.common import tracing as rag_trace
 
 
 class TestReasonerArtifacts(unittest.TestCase):
+    def test_rag_agent_pipeline_also_flushes(self) -> None:
+        """TabQa 绑 KB 时 pipeline=rag_agent，须与 reasoner/askdata 一样落盘。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "reasoner"
+            with unittest.mock.patch.dict(
+                "os.environ",
+                {
+                    "REASONER_ARTIFACTS_ENABLED": "true",
+                    "REASONER_ARTIFACTS_DIR": str(root),
+                    "RAG_TRACE_ENABLED": "false",
+                },
+            ):
+                with rag_trace.rag_request(
+                    user_id=1,
+                    session_id="sess_ragagent01",
+                    request_id="req_ragagent01",
+                    pipeline="rag_agent",
+                ):
+                    rag_trace.set_run_meta(
+                        mode="react",
+                        user_input="根据附件汇总",
+                        status="ok",
+                    )
+                    rag_trace.append_phase("load_context", node="load_context")
+            day_dirs = list((root / "transcript").glob("*"))
+            self.assertTrue(day_dirs, "rag_agent must write transcript")
+            files = list(day_dirs[0].glob("*.json"))
+            self.assertEqual(len(files), 1)
+            data = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertEqual(data["pipeline"], "rag_agent")
+
     def test_flush_writes_transcript_and_trace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "reasoner"
@@ -81,7 +112,11 @@ class TestReasonerArtifacts(unittest.TestCase):
             phases = [p.get("phase") for p in transcript["payload"]]
             self.assertEqual(phases[0], "user")
             self.assertIn("load_context", phases)
-            self.assertIn("react_agent", phases)
+            # react_agent (+ tools_exec) 会 coalesce 为 react_turn
+            self.assertTrue(
+                "react_agent" in phases or "react_turn" in phases,
+                phases,
+            )
             self.assertIn("finalize", phases)
             self.assertGreaterEqual(transcript["steps"], 1)
 

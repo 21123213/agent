@@ -19,6 +19,7 @@ import {
 import { PlusOutlined, SendOutlined, DeleteOutlined } from "@ant-design/icons";
 import ChatMarkdown from "@/components/ChatMarkdown";
 import AskdataErGraph from "@/components/AskdataErGraph";
+import SkillPicker from "@/components/SkillPicker";
 import { getUserInfo } from "@/utils/auth";
 import { userFacingError } from "@/utils/userError";
 import {
@@ -35,6 +36,8 @@ import {
 
 const { Text, Title } = Typography;
 const { TextArea } = Input;
+
+const ASKDATA_LOCKED_SKILLS = ["askdata"];
 
 interface Bubble {
   role: "user" | "assistant";
@@ -53,6 +56,9 @@ export default function TabAskData() {
   );
   const [messages, setMessages] = useState<Bubble[]>([]);
   const [input, setInput] = useState("");
+  const [skillIds, setSkillIds] = useState<string[]>(() => [
+    ...ASKDATA_LOCKED_SKILLS,
+  ]);
   const [sending, setSending] = useState(false);
   const [phase, setPhase] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -142,8 +148,15 @@ export default function TabAskData() {
     let denied = false;
 
     try {
+      const skills = Array.from(
+        new Set([...ASKDATA_LOCKED_SKILLS, ...skillIds.filter(Boolean)])
+      );
       await streamAskdataChat(
-        { query: q, session_id: sessionId || undefined },
+        {
+          query: q,
+          session_id: sessionId || undefined,
+          skill_ids: skills,
+        },
         (event, data) => {
           if (event === "meta" && data.session_id) {
             metaSid = String(data.session_id);
@@ -330,6 +343,12 @@ export default function TabAskData() {
           )}
           <div ref={endRef} />
         </div>
+        <SkillPicker
+          value={skillIds}
+          onChange={setSkillIds}
+          lockedIds={ASKDATA_LOCKED_SKILLS}
+          disabled={sending}
+        />
         <Space.Compact style={{ width: "100%" }}>
           <TextArea
             value={input}

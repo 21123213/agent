@@ -3,9 +3,11 @@
  *
  * 可调整用户的 role_id / unit_id / is_active。
  * 注册默认 viewer；由此处提权。
+ * 另提供「手动触发工作区 GC」按钮（清过期会话附件与 .tmp 孤儿）。
  */
 import { useEffect, useState } from "react";
 import {
+  Button,
   Select,
   Switch,
   Table,
@@ -14,6 +16,7 @@ import {
   Space,
   Tag,
 } from "antd";
+import { ClearOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import {
   getAdminCapabilities,
@@ -25,6 +28,7 @@ import {
   type AdminUnit,
   type AdminUser,
 } from "@/api/admin";
+import { runWorkspaceGc } from "@/api/workspace";
 
 const { Title, Text } = Typography;
 
@@ -34,6 +38,8 @@ export default function TabAdminUsers() {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [roles, setRoles] = useState<AdminRole[]>([]);
   const [units, setUnits] = useState<AdminUnit[]>([]);
+  const [gcRunning, setGcRunning] = useState(false);
+  const [gcHint, setGcHint] = useState<string>("");
 
   const reload = async () => {
     setLoading(true);
@@ -73,6 +79,24 @@ export default function TabAdminUsers() {
       await reload();
     } catch {
       /* */
+    }
+  };
+
+  const onRunWorkspaceGc = async () => {
+    setGcRunning(true);
+    setGcHint("");
+    try {
+      const res = await runWorkspaceGc();
+      const data = res?.data || {};
+      const expired = Number(data.expired_deleted ?? 0);
+      const orphans = Number(data.tmp_orphans_deleted ?? 0);
+      const tip = `GC 完成：过期删除 ${expired} 个，临时孤儿 ${orphans} 个`;
+      setGcHint(tip);
+      message.success(tip);
+    } catch {
+      setGcHint("GC 失败（见接口错误提示）");
+    } finally {
+      setGcRunning(false);
     }
   };
 
@@ -156,6 +180,25 @@ export default function TabAdminUsers() {
           可跨 unit 查数。
         </Text>
       </Space>
+
+      <Space style={{ marginBottom: 16 }} wrap>
+        <Button
+          icon={<ClearOutlined />}
+          loading={gcRunning}
+          onClick={onRunWorkspaceGc}
+        >
+          手动清理工作区附件 (GC)
+        </Button>
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          清理已过期的会话附件/产物，以及超过 1 小时的写出临时文件（.tmp）
+        </Text>
+        {gcHint ? (
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            {gcHint}
+          </Text>
+        ) : null}
+      </Space>
+
       <Table
         rowKey="id"
         loading={loading}

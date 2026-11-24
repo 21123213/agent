@@ -9,6 +9,7 @@ const PHASE_LABEL: Record<string, string> = {
   reviewing: "检查结果",
   generating: "生成中",
   waiting_user: "等待补充",
+  waiting_extract: "等待附件抽取",
 };
 
 export function formatAgentPhase(

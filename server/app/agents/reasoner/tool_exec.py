@@ -81,8 +81,7 @@ def _bind_askdata_tool_context(state: ReasonerState):
     仅当本轮 skill 含 askdata 时绑定；同轮多跳复用已有 ctx（保留 events）。
     """
     skills = {str(s) for s in (state.get("skill_ids") or [])}
-    force = {str(s) for s in (state.get("force_skills") or [])}
-    if "askdata" not in skills and "askdata" not in force:
+    if "askdata" not in skills:
         return None
     existing = get_askdata_ctx()
     uid = int(state.get("user_id") or 0)
@@ -103,10 +102,60 @@ def _bind_askdata_tool_context(state: ReasonerState):
     return bind_askdata_ctx(ctx)
 
 
+def _bind_workspace_tool_context(state: ReasonerState):
+    """仅当本轮 skill 含 workspace 时绑定会话桌面上下文。"""
+    from app.agents.workspace.context import (
+        WorkspaceToolContext,
+        bind as bind_ws_ctx,
+    )
+
+    skills = {str(s) for s in (state.get("skill_ids") or [])}
+    if "workspace" not in skills:
+        return None
+    sid = str(state.get("session_id") or "").strip()
+    if not sid:
+        return None
+    # 取最近一条非补充 Human 作为压缩/选格式参考
+    query = ""
+    from langchain_core.messages import HumanMessage
+
+    for m in reversed(list(state.get("messages") or [])):
+        if isinstance(m, HumanMessage):
+            text = str(m.content or "")
+            if text.startswith("【用户补充】"):
+                continue
+            query = text
+            break
+    # 与 rag_request / transcript / LangSmith 同一业务 request_id（勿用 session_id）
+    rid = str(
+        state.get("ws_request_id") or rag_trace.get_request_id() or ""
+    ).strip()
+    raw_ids = state.get("attachment_ids") or []
+    att_ids: list[int] = []
+    for x in raw_ids:
+        try:
+            n = int(x)
+            if n > 0:
+                att_ids.append(n)
+        except (TypeError, ValueError):
+            continue
+    ctx = WorkspaceToolContext(
+        session_id=sid,
+        user_id=int(state.get("user_id") or 0),
+        unit_id=int(state.get("unit_id") or 0),
+        request_id=rid,
+        user_query=query,
+        attachment_ids=att_ids,
+        list_scope="turn",
+    )
+    return bind_ws_ctx(ctx)
+
+
 def _bind_tool_contexts(state: ReasonerState) -> None:
-    """进入工具批前绑定 rag / askdata 上下文（可并存）。"""
+    """进入工具批前绑定 rag / askdata / workspace 上下文（可并存）。"""
     _bind_rag_tool_context(state)
     _bind_askdata_tool_context(state)
+    _bind_workspace_tool_context(state)
 
 
 def _budget_and_chunks_from_tools(

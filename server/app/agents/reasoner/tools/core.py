@@ -34,6 +34,9 @@ USER_REQUIRED_FIELDS: Dict[str, Set[str]] = {
     "echo": set(),
     "web_search": set(),
     "rag_search": set(),
+    "ws_list": set(),
+    "ws_read": set(),
+    "ws_write": set(),
 }
 
 
@@ -222,4 +225,8 @@ def build_tools_for_skills(skill_ids: list[str] | None = None) -> list[Structure
         from app.agents.reasoner.tools.askdata_tools import build_askdata_tools
 
         tools.extend(build_askdata_tools())
+    if "workspace" in ids:
+        from app.agents.reasoner.tools.workspace_tools import build_workspace_tools
+
+        tools.extend(build_workspace_tools())
     return tools

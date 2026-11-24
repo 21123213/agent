@@ -29,18 +29,24 @@ def artifacts_enabled() -> bool:
     return os.getenv("REASONER_ARTIFACTS_ENABLED", "true").lower() == "true"
 
 
+def _repo_root() -> Path:
+    """``server/app/common/this`` → 仓库根（Docker 下多为 ``/app``）。"""
+    return Path(__file__).resolve().parents[3]
+
+
 def default_log_root() -> Path:
     env = (os.getenv("REASONER_ARTIFACTS_DIR") or "").strip()
     if env:
         path = Path(env).expanduser()
         if not path.is_absolute():
-            path = Path.cwd() / path
+            # 与 workspace ops_log 一致：相对路径锚仓库根，避免 cwd=server/ 时散落
+            path = _repo_root() / path
         return path.resolve()
-    # 与 rag_trace 同级：默认 logs/reasoner（相对 cwd）
+    # 与 rag_trace 同级：默认 logs/reasoner（相对仓库根，非 cwd）
     raw = os.getenv("RAG_TRACE_DIR", "logs")
     base = Path(raw)
     if not base.is_absolute():
-        base = Path.cwd() / base
+        base = _repo_root() / base
     return (base / "reasoner").resolve()
 
 

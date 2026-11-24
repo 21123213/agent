@@ -144,6 +144,9 @@ async def get_history(
                     content=m.get("content") or "",
                     sources=m.get("sources"),
                     created_at=m.get("created_at"),
+                    metadata=m.get("metadata")
+                    if isinstance(m.get("metadata"), dict)
+                    else None,
                 )
                 for m in msgs
             ],
@@ -261,6 +264,8 @@ async def chat_stream(
             vector_weight=vw,
             bm25_weight=bw,
             answer_mode=am,
+            skill_ids=body.skill_ids,
+            attachment_ids=body.attachment_ids,
         ):
             yield frame
 

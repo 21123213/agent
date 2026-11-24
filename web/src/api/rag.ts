@@ -9,7 +9,8 @@
 import request from "@/utils/request";
 import { getUserInfo } from "@/utils/auth";
 
-const CHAT_TIMEOUT_MS = 180_000;
+/** 多附件 + 多轮工具（大量 ws_read / ws_write）易超过 3 分钟；过短会 abort 导致界面卡住 */
+const CHAT_TIMEOUT_MS = 360_000;
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "";
 
 // ---------------------------------------------------------------------------
@@ -38,6 +39,11 @@ export type RagMessage = {
   content: string;
   sources?: RagSource[] | null;
   created_at?: string | null;
+  metadata?: {
+    attachment_ids?: number[];
+    attachments?: { id?: number; original_filename?: string }[];
+    [k: string]: unknown;
+  } | null;
 };
 
 export type RagStreamPhase =
@@ -62,6 +68,8 @@ export type RagChatStreamBody = {
   vector_weight?: number;
   bm25_weight?: number;
   answer_mode?: RagAnswerMode;
+  skill_ids?: string[];
+  attachment_ids?: number[];
 };
 
 const ANSWER_MODE_KEY = "rag_answer_mode";
@@ -312,8 +320,21 @@ export const sendRagQueryStream = async (
       const payload = parseSSEBlock(buffer.trim());
       if (payload) dispatchSSE(payload, callbacks);
     }
+  } catch (error) {
+    // 超时 abort 发生在 reader.read() 上时，必须走 onError，否则气泡一直 streaming
+    if (error instanceof DOMException && error.name === "AbortError") {
+      callbacks.onError?.("请求超时或已取消");
+      return;
+    }
+    callbacks.onError?.(
+      error instanceof Error ? error.message : "流式读取失败"
+    );
   } finally {
     window.clearTimeout(timeoutId);
-    reader.releaseLock();
+    try {
+      reader.releaseLock();
+    } catch {
+      /* ignore */
+    }
   }
 };

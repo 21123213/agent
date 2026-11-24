@@ -69,6 +69,19 @@ celery -A app.celery_app.celery_app worker --loglevel=info --pool=solo
 | GET | `/api/files/{id}/chunks` | 切片 |
 | DELETE | `/api/files/{id}` | 删 DB + 向量 |
 
+### 会话工作区（`/api/workspace`，与 KB 分离）
+
+附件落本地目录 / Docker 卷 `workspace_data`（**不用** MinIO）。技能 id=`workspace`。  
+详见 [`docs/workspace-skill-landing.md`](../docs/workspace-skill-landing.md)。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/workspace/sessions/{sid}/upload` | 上传到 inbox → 异步抽取 |
+| GET | `/api/workspace/sessions/{sid}/files` | 列表 |
+| GET | `/api/workspace/sessions/{sid}/files/{id}/download` | 下载原件/产物 |
+| DELETE | `/api/workspace/sessions/{sid}/files/{id}` | 可选立刻删 |
+| POST | `/api/workspace/gc` | TTL + tmp 孤儿清理 |
+
 ### 检索 / 评测（代码已有，非 HTTP 问答）
 
 - `agents/rag/pipeline/retrieve_full.py`：线上正式检索链路。

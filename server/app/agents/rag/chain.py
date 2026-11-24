@@ -173,12 +173,16 @@ async def stream_rag_agent_events(
     vector_weight: Optional[float] = None,
     bm25_weight: Optional[float] = None,
     answer_mode: str = "deep",
+    skill_ids: Optional[List[str]] = None,
+    attachment_ids: Optional[List[int]] = None,
 ) -> AsyncIterator[str]:
     """
     Online 正式路径：SSE 文本帧（meta / status / delta / done / error）。
 
     - ``answer_mode=quick``：baseline 检索 + 4 万 token + ReAct（QUICK 模型）
     - ``answer_mode=deep``：full 检索 + 8 万 token + ReAct（中间 FAST、收口 DEEP）
+    - ``skill_ids``：前端选择的技能；不再服务端强制 rag
+    - ``attachment_ids``：本轮工作区附件
     """
     from app.agents.reasoner.agent import astream_reasoner
 
@@ -199,6 +203,8 @@ async def stream_rag_agent_events(
         agent_type="rag",
         skip_ensure=True,
         answer_mode=am,
+        skill_ids=skill_ids,
+        attachment_ids=attachment_ids,
     ):
         ev = item.get("event") or "message"
         data = item.get("data") if isinstance(item.get("data"), dict) else {}
