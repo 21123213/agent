@@ -119,6 +119,8 @@ services:
     env_file:
       - .env
     environment:
+      # 容器默认 UTC；与宿主机东八区对齐，避免 celery/uvicorn 日志差 8 小时
+      TZ: Asia/Shanghai
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_URL: redis://redis:6379/0
@@ -163,6 +165,7 @@ services:
     env_file:
       - .env
     environment:
+      TZ: Asia/Shanghai
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_URL: redis://redis:6379/0
