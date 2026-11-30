@@ -33,6 +33,21 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+
+class SoftToolFailure(Exception):
+    """
+    工具业务软失败（如返回 JSON ``ok: false``）。
+
+    - **不重试**（避免 403/业务拒绝对同一请求打满 attempt）
+    - 计 **1** 次熔断失败
+    - ``content`` 原样回传给模型作观察
+    """
+
+    def __init__(self, content: str) -> None:
+        self.content = content or ""
+        super().__init__(self.content)
+
+
 # 确定性业务/语法错误：不重试，整次调用只记 1 次熔断失败后抛出
 _NON_RETRYABLE_TYPE_NAMES = frozenset(
     {
@@ -45,6 +60,7 @@ _NON_RETRYABLE_TYPE_NAMES = frozenset(
         "KeyError",
         "AttributeError",
         "JSONDecodeError",
+        "SoftToolFailure",
     }
 )
 
@@ -123,10 +139,15 @@ def call_with_retry(
                 kind=policy.retry_kind,
             )
             # 不可重试：整次调用记 1 次失败后抛出
-            if _is_non_retryable(exc):
+            if isinstance(exc, SoftToolFailure) or _is_non_retryable(exc):
                 if breaker is not None:
                     breaker.on_failure()
-                logger.error(
+                log_fn = (
+                    logger.warning
+                    if isinstance(exc, SoftToolFailure)
+                    else logger.error
+                )
+                log_fn(
                     "event=retry_non_retryable dependency=%s attempt=%s "
                     "retry_kind=%s error_type=%s error=%s",
                     dependency,
@@ -237,10 +258,15 @@ async def call_with_retry_async(
                 attempt=str(attempt),
                 kind=policy.retry_kind,
             )
-            if _is_non_retryable(exc):
+            if isinstance(exc, SoftToolFailure) or _is_non_retryable(exc):
                 if breaker is not None:
                     breaker.on_failure()
-                logger.error(
+                log_fn = (
+                    logger.warning
+                    if isinstance(exc, SoftToolFailure)
+                    else logger.error
+                )
+                log_fn(
                     "event=retry_non_retryable dependency=%s attempt=%s "
                     "retry_kind=%s error_type=%s error=%s",
                     dependency,

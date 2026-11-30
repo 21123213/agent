@@ -156,6 +156,9 @@ class Settings(BaseSettings):
     reasoner_rag_search_max: int = 2
     # 同批 / 同层工具最大并行数（ReAct 与 PE 同层共用）
     reasoner_max_parallel_tools: int = 5
+    # ReAct 强制收口 synthesize：工具观察摘要截断（字符；env 可配）
+    reasoner_synth_obs_max_chars: int = 6000
+    reasoner_synth_obs_per_tool: int = 1200
 
     # checkpointer TTL（秒）
     reasoner_checkpoint_ttl: int = 86400

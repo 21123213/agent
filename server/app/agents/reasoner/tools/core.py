@@ -23,9 +23,26 @@ from langchain_core.tools import StructuredTool, tool
 from app.agents.reasoner.travel.services import web_search as web_search_svc
 from app.common.backoff import BackoffPolicy
 from app.common.circuit_breaker import CircuitOpenError
-from app.common.retry import RetryPolicy, call_with_retry, call_with_retry_async
+from app.common.retry import (
+    RetryPolicy,
+    SoftToolFailure,
+    call_with_retry,
+    call_with_retry_async,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _is_ok_false_payload(content: str) -> bool:
+    """工具返回 JSON 含 ``ok: false`` → 业务软失败（不计重试、计熔断）。"""
+    c = (content or "").lower()
+    return '"ok": false' in c or '"ok":false' in c
+
+
+def _text_or_soft_fail(content: str) -> str:
+    if _is_ok_false_payload(content):
+        raise SoftToolFailure(content)
+    return content
 
 # tool_name → 允许向用户追问的字段白名单（空 = 从不因缺参问人）
 USER_REQUIRED_FIELDS: Dict[str, Set[str]] = {
@@ -64,10 +81,14 @@ def _wrap_sync(tool_name: str, fn):
         dep = f"tool:{tool_name}"
 
         def _call() -> str:
-            return fn(**kwargs)
+            raw = fn(**kwargs)
+            text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+            return _text_or_soft_fail(text)
 
         try:
             return call_with_retry(dep, _call, policy=_retry_policy())
+        except SoftToolFailure as exc:
+            return exc.content
         except CircuitOpenError as exc:
             logger.warning(
                 "tool circuit open name=%s failures=%s",
@@ -91,12 +112,13 @@ async def _wrap_async(tool_name: str, coro_factory) -> str:
 
     async def _call() -> str:
         raw = await coro_factory()
-        if isinstance(raw, str):
-            return raw
-        return json.dumps(raw, ensure_ascii=False)
+        text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+        return _text_or_soft_fail(text)
 
     try:
         return await call_with_retry_async(dep, _call, policy=_retry_policy())
+    except SoftToolFailure as exc:
+        return exc.content
     except CircuitOpenError as exc:
         logger.warning(
             "tool circuit open name=%s failures=%s",
@@ -175,7 +197,11 @@ def _echo_impl(text: str) -> str:
 def build_core_tools() -> list[StructuredTool]:
     @tool("get_time")
     def get_time() -> str:
-        """获取当前时间（UTC 与本地）。相对日期场景应先调用本工具锚定「今天」。"""
+        """获取当前时间（UTC 与本地）。
+
+        凡涉及「今天/今年/最近/本月」等相对时间，或随后要在 web_search 里写年份，
+        必须先调本工具锚定「今天」，禁止用模型记忆中的年份。
+        """
         return _wrap_sync("get_time", lambda: _get_time_impl())()
 
     @tool("calculator")
@@ -192,13 +218,20 @@ def build_core_tools() -> list[StructuredTool]:
 
     @tool("web_search")
     async def web_search(
-        query: Annotated[str, "搜索问题或关键词"],
+        query: Annotated[
+            str,
+            "搜索关键词；含年份/「今年」等时须先 get_time，用其本地年份写进 query",
+        ],
         freshness: Annotated[
             str, "时效：oneDay/oneWeek/oneMonth/oneYear/noLimit"
         ] = "oneYear",
         count: Annotated[int, "返回条数（服务端会再截断）"] = 0,
     ) -> str:
-        """通用网页搜索（博查）。返回已截断短摘要；一次搜准、够用即停。"""
+        """通用网页搜索（博查）。返回已截断短摘要；一次搜准、够用即停。
+
+        相对时间场景：先 get_time，再把锚定后的具体年份/日期写进 query；
+        勿凭模型记忆填写年份。query 尽量贴近用户意图，不要无依据地改写年代。
+        """
         return await _wrap_async(
             "web_search",
             lambda: web_search_svc.web_search(

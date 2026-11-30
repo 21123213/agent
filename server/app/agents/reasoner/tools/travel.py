@@ -5,9 +5,8 @@
 """
 from __future__ import annotations
 
-import json
 import logging
-from typing import Annotated, Any, Optional
+from typing import Annotated, Optional
 
 from langchain_core.tools import StructuredTool, tool
 
@@ -17,9 +16,7 @@ from app.agents.reasoner.travel.services import route as route_svc
 from app.agents.reasoner.travel.services import stay as stay_svc
 from app.agents.reasoner.travel.services import transport as transport_svc
 from app.agents.reasoner.travel.services import weather as weather_svc
-from app.common.backoff import BackoffPolicy
-from app.common.circuit_breaker import CircuitOpenError
-from app.common.retry import RetryPolicy, call_with_retry_async
+from app.agents.reasoner.tools.core import _wrap_async
 
 logger = logging.getLogger(__name__)
 
@@ -32,46 +29,6 @@ TRAVEL_USER_REQUIRED_FIELDS: dict[str, set[str]] = {
     "search_stay": set(),
     "plan_transport": set(),
 }
-
-
-def _retry_policy() -> RetryPolicy:
-    return RetryPolicy(
-        max_attempts=3,
-        backoff=BackoffPolicy(),
-        retry_kind="transient",
-        use_circuit_breaker=True,
-    )
-
-
-def _to_json(data: Any) -> str:
-    if isinstance(data, str):
-        return data
-    return json.dumps(data, ensure_ascii=False)
-
-
-async def _wrap_async(tool_name: str, coro_factory):
-    dep = f"tool:{tool_name}"
-
-    async def _call() -> str:
-        raw = await coro_factory()
-        return _to_json(raw)
-
-    try:
-        return await call_with_retry_async(dep, _call, policy=_retry_policy())
-    except CircuitOpenError as exc:
-        logger.warning(
-            "tool circuit open name=%s failures=%s",
-            tool_name,
-            getattr(exc, "failures", 0),
-        )
-        return (
-            f"工具暂时不可用（熔断）：{exc.dependency}"
-            f"（连续逻辑失败≈{getattr(exc, 'failures', 0)}；"
-            "请改用其它工具或稍后重试，勿立即重复调用同一工具）"
-        )
-    except Exception as exc:
-        logger.exception("tool failed name=%s", tool_name)
-        return f"工具执行失败：{type(exc).__name__}: {exc}"
 
 
 def build_travel_tools() -> list[StructuredTool]:

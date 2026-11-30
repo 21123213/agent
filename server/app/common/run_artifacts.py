@@ -199,42 +199,58 @@ def coalesce_react_turns(
                             }
                         )
 
-            out.append(
-                {
-                    "phase": "react_turn",
-                    "step": cur.get("step"),
-                    "node": "react_agent",
-                    "purpose": cur.get("purpose"),
-                    "provider": cur.get("provider"),
-                    "model": cur.get("model"),
-                    "force": cur.get("force"),
-                    "answer_preview": cur.get("answer_preview") or "",
-                    "tools": tools_out,
-                    "ok_steps": nxt.get("ok_steps"),
-                    "fail_steps": nxt.get("fail_steps"),
-                    "failed_tools": nxt.get("failed_tools") or [],
-                }
-            )
+            turn: Dict[str, Any] = {
+                "phase": "react_turn",
+                "step": cur.get("step"),
+                "node": "react_agent",
+                "purpose": cur.get("purpose"),
+                "provider": cur.get("provider"),
+                "model": cur.get("model"),
+                "force": cur.get("force"),
+                "answer_preview": cur.get("answer_preview") or "",
+                "tools": tools_out,
+                "ok_steps": nxt.get("ok_steps"),
+                "fail_steps": nxt.get("fail_steps"),
+                "failed_tools": nxt.get("failed_tools") or [],
+            }
+            for key in (
+                "force_reason",
+                "prompt_tokens_est",
+                "completion_tokens_est",
+                "budget",
+                "synthesized",
+            ):
+                if cur.get(key) is not None:
+                    turn[key] = cur.get(key)
+            out.append(turn)
             i += 2
             continue
 
         if phase == "react_agent":
             # 无工具：仍收成 turn，便于统一浏览
             calls = cur.get("tool_calls") or []
-            out.append(
-                {
-                    "phase": "react_turn",
-                    "step": cur.get("step"),
-                    "node": "react_agent",
-                    "purpose": cur.get("purpose"),
-                    "provider": cur.get("provider"),
-                    "model": cur.get("model"),
-                    "force": cur.get("force"),
-                    "answer_preview": cur.get("answer_preview") or "",
-                    "tools": [],
-                    "tool_calls": calls,
-                }
-            )
+            turn = {
+                "phase": "react_turn",
+                "step": cur.get("step"),
+                "node": "react_agent",
+                "purpose": cur.get("purpose"),
+                "provider": cur.get("provider"),
+                "model": cur.get("model"),
+                "force": cur.get("force"),
+                "answer_preview": cur.get("answer_preview") or "",
+                "tools": [],
+                "tool_calls": calls,
+            }
+            for key in (
+                "force_reason",
+                "prompt_tokens_est",
+                "completion_tokens_est",
+                "budget",
+                "synthesized",
+            ):
+                if cur.get(key) is not None:
+                    turn[key] = cur.get(key)
+            out.append(turn)
             i += 1
             continue
 

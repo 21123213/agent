@@ -163,11 +163,14 @@ def _budget_and_chunks_from_tools(
 ) -> dict:
     budget = dict(state.get("budget") or empty_budget())
     for meta in step_results:
+        tool = str(meta.get("tool") or "")
+        # web_search：成功/失败都计次（避免 403 等软失败绕过配额）
+        if tool == "web_search":
+            budget = add_web_search(budget)  # type: ignore[arg-type]
+            continue
         if not meta.get("ok"):
             continue
-        if meta.get("tool") == "web_search":
-            budget = add_web_search(budget)  # type: ignore[arg-type]
-        elif meta.get("tool") == "rag_search":
+        if tool == "rag_search":
             budget = add_rag_search(budget)  # type: ignore[arg-type]
     out: dict = {"budget": budget}
     ctx = get_rag_ctx()

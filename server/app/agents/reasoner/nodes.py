@@ -268,13 +268,63 @@ def load_context(state: ReasonerState) -> dict:
         }
 
 
+def _react_tool_observations_summary(
+    messages: List[BaseMessage],
+    *,
+    max_chars: int | None = None,
+    per_tool: int | None = None,
+) -> str:
+    """本轮 Human 之后的 ToolMessage 摘要，供强制收口 synthesize。
+
+    截断读 Settings：``REASONER_SYNTH_OBS_MAX_CHARS`` / ``REASONER_SYNTH_OBS_PER_TOOL``。
+    """
+    s = get_settings()
+    total_cap = int(
+        max_chars
+        if max_chars is not None
+        else (getattr(s, "reasoner_synth_obs_max_chars", 6000) or 6000)
+    )
+    per_cap = int(
+        per_tool
+        if per_tool is not None
+        else (getattr(s, "reasoner_synth_obs_per_tool", 1200) or 1200)
+    )
+    total_cap = max(200, total_cap)
+    per_cap = max(80, min(per_cap, total_cap))
+
+    cut = 0
+    for i, m in enumerate(messages):
+        if isinstance(m, HumanMessage):
+            cut = i + 1
+    lines: List[str] = []
+    used = 0
+    for m in messages[cut:]:
+        if not isinstance(m, ToolMessage):
+            continue
+        name = str(getattr(m, "name", None) or "tool")
+        body = str(m.content or "").strip()
+        if len(body) > per_cap:
+            body = body[:per_cap] + "…"
+        chunk = f"[{name}] {body}"
+        if used + len(chunk) > total_cap:
+            remain = total_cap - used
+            if remain > 80:
+                lines.append(chunk[:remain] + "…")
+            break
+        lines.append(chunk)
+        used += len(chunk) + 2
+    return "\n\n".join(lines) if lines else "（无工具观察）"
+
+
 def agent_node(state: ReasonerState) -> dict:
     """
     ReAct 决策节点：LLM + bind_tools。
 
-    - 硬闸 / force_final：不绑工具，只综合已有观察作答。
+    - 硬闸 / force_final：``tool_choice=none``；无正文则另起 synthesize 兜底。
     - 软闸：把 soft_hint 拼进一条临时 SystemMessage。
     """
+    from app.common.llm_text import normalize_llm_text
+
     cfg = budget_config_from_state(state)
     budget = state.get("budget") or empty_budget()
     force, reason = should_force_final(budget, cfg)
@@ -297,7 +347,7 @@ def agent_node(state: ReasonerState) -> dict:
             SystemMessage(
                 content=(
                     f"【系统收口 reason={reason}】禁止再调用工具；"
-                    "基于已有对话与工具观察给出完整中文最终回答。"
+                    "不要输出 tool_calls；基于已有对话与工具观察给出完整中文最终回答。"
                 )
             )
         ]
@@ -314,10 +364,23 @@ def agent_node(state: ReasonerState) -> dict:
             use_purpose = Purpose.FAST
         provider, model_id = resolve_model_for_purpose(use_purpose)
         llm = get_chat(use_purpose, temperature=0.3)
-        if force or not tools:
-            bound = llm
-        else:
+        if force:
+            # 仍声明工具 schema + tool_choice=none，比「完全不绑」更硬；失败则退回裸 LLM
+            if tools:
+                try:
+                    bound = llm.bind_tools(tools, tool_choice="none")
+                except Exception:
+                    logger.warning(
+                        "bind_tools(tool_choice=none) unsupported; unbound llm",
+                        exc_info=True,
+                    )
+                    bound = llm
+            else:
+                bound = llm
+        elif tools:
             bound = llm.bind_tools(tools)
+        else:
+            bound = llm
 
         # 同步 invoke（未走 invoke_chat，故在此补齐 trace 字段）
         ai: AIMessage = bound.invoke(list(messages))  # type: ignore[assignment]
@@ -332,8 +395,11 @@ def agent_node(state: ReasonerState) -> dict:
             )
         if usage_p == 0:
             # 粗估：字符近似（仅用于软硬闸，非计费）
-            usage_p = max(1, sum(len(str(getattr(m, "content", "") or "")) for m in messages) // 2)
-            usage_c = max(1, len(str(ai.content or "")) // 2)
+            usage_p = max(
+                1,
+                sum(len(str(getattr(m, "content", "") or "")) for m in messages) // 2,
+            )
+            usage_c = max(1, len(normalize_llm_text(ai.content)) // 2 or 1)
         budget = add_llm_usage(budget, usage_p, usage_c)
 
         raw_calls = getattr(ai, "tool_calls", None) or []
@@ -359,6 +425,37 @@ def agent_node(state: ReasonerState) -> dict:
                     else:
                         slim_args[str(k)] = v
                 call_details.append({"name": name, "id": cid, "args": slim_args})
+
+        synthesized = False
+        final_answer_out: Optional[str] = None
+        if force:
+            text = normalize_llm_text(ai.content)
+            # 收口轮丢弃一切 tool_calls；无正文则另起 synthesize
+            if not text:
+                synth_reason = (reason or "force_final") + "+synth"
+                text = _synthesize_forced_final_answer(
+                    user_q=_user_question_from_messages(messages),
+                    table=_react_tool_observations_summary(messages),
+                    reason=synth_reason,
+                    answer_mode=str(state.get("answer_mode") or "") or None,
+                )
+                synthesized = True
+                reason = synth_reason
+            ai = AIMessage(content=text)
+            call_names = []
+            call_details = []
+            final_answer_out = text
+
+        force_reason = (reason or "") if force else ""
+        if force and not force_reason and state.get("force_final"):
+            force_reason = "force_final"
+        budget_snap = {
+            "prompt_tokens": int(budget.get("prompt_tokens") or 0),
+            "completion_tokens": int(budget.get("completion_tokens") or 0),
+            "web_search_calls": int(budget.get("web_search_calls") or 0),
+            "rag_search_calls": int(budget.get("rag_search_calls") or 0),
+            "soft_nudged": bool(budget.get("soft_nudged")),
+        }
         tr.update(
             {
                 "purpose": use_purpose.value,
@@ -367,10 +464,12 @@ def agent_node(state: ReasonerState) -> dict:
                 "answer_mode": state.get("answer_mode") or "deep",
                 "mode": state.get("mode") or "react",
                 "force": force,
-                "force_reason": reason or "",
+                "force_reason": force_reason,
+                "synthesized": synthesized,
                 "tool_calls": call_names,
                 "prompt_tokens_est": usage_p,
                 "completion_tokens_est": usage_c,
+                "budget": budget_snap,
                 "answer_preview": rag_trace.truncate_text(str(ai.content or "")),
             }
         )
@@ -382,24 +481,33 @@ def agent_node(state: ReasonerState) -> dict:
             provider=provider,
             model=model_id,
             force=force,
+            force_reason=force_reason or None,
+            synthesized=synthesized or None,
+            prompt_tokens_est=usage_p,
+            completion_tokens_est=usage_c,
+            budget=budget_snap,
             tool_calls=call_details,
             answer_preview=rag_trace.truncate_text(str(ai.content or ""), 500),
         )
         logger.info(
-            "reasoner agent step=%s purpose=%s model=%s force=%s tool_calls=%s",
+            "reasoner agent step=%s purpose=%s model=%s force=%s synth=%s tool_calls=%s",
             step,
             use_purpose.value,
             model_id,
             force,
+            synthesized,
             call_names,
         )
-        return {
+        out: Dict[str, Any] = {
             "messages": [ai],
             "budget": budget,
             "soft_hint": soft_hint,
             "force_final": force,
             "step": step + 1,
         }
+        if final_answer_out is not None:
+            out["final_answer"] = final_answer_out
+        return out
 
 
 def gate_user(state: ReasonerState) -> dict:
@@ -1030,9 +1138,24 @@ def extract_turn_final_answer(messages: list | None) -> str:
 
 def finalize(state: ReasonerState) -> dict:
     """从本轮最终 AIMessage（无 tool_calls）提取答案；不回落到短记忆里的上轮答。"""
+    msgs = list(state.get("messages") or [])
     answer = (state.get("final_answer") or "").strip()
     if not answer:
-        answer = extract_turn_final_answer(list(state.get("messages") or []))
+        answer = extract_turn_final_answer(msgs)
+    # force 收口仍无正文：最后一道 synthesize（与 agent_node 兜底双保险）
+    if not answer and state.get("force_final"):
+        answer = _synthesize_forced_final_answer(
+            user_q=_user_question_from_messages(msgs),
+            table=_react_tool_observations_summary(msgs),
+            reason="finalize_synth",
+            answer_mode=str(state.get("answer_mode") or "") or None,
+        )
+        rag_trace.append_phase(
+            "finalize_synth",
+            node="finalize",
+            answer_preview=rag_trace.truncate_text(answer),
+            answer_len=len(answer or ""),
+        )
     if not answer:
         answer = "（未能生成有效回答）"
     rag_trace.append_phase(
