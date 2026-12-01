@@ -215,6 +215,20 @@ def rag_request(
         session_id=session_id or "",
     )
     root_cm.__enter__()
+    # 根 OTel span：否则 Jaeger 里只有零散子 span，不好按一次问答检索
+    otel_cm = None
+    tracer = get_tracer()
+    if tracer is not None:
+        try:
+            otel_cm = tracer.start_as_current_span(f"rag.{pipe}.run")
+            otel_span = otel_cm.__enter__()
+            if otel_span is not None:
+                otel_span.set_attribute("rag.request_id", rid)
+                otel_span.set_attribute("rag.pipeline", pipe)
+                if session_id:
+                    otel_span.set_attribute("rag.session_id", session_id)
+        except Exception:
+            otel_cm = None
     try:
         yield rid
     except Exception as exc:
@@ -223,12 +237,24 @@ def rag_request(
             root_cm.__exit__(type(exc), exc, exc.__traceback__)
         except Exception:
             pass
+        if otel_cm is not None:
+            try:
+                otel_cm.__exit__(type(exc), exc, exc.__traceback__)
+            except Exception:
+                pass
+            otel_cm = None
         raise
     else:
         try:
             root_cm.__exit__(None, None, None)
         except Exception:
             pass
+        if otel_cm is not None:
+            try:
+                otel_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            otel_cm = None
     finally:
         # 无论是否显式 finish，退出请求时按 request 聚合落盘
         flush_request_trace()

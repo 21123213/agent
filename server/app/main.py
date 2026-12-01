@@ -14,7 +14,7 @@ from app.api.rag_router import router as rag_router
 from app.api.reasoner_router import router as reasoner_router
 from app.api.stub_router import router as stub_router
 from app.api.workspace_router import router as workspace_router
-from app.common.observability import bootstrap_observability
+from app.common.observability import OTelHTTPMiddleware, bootstrap_observability
 from app.settings import get_settings
 
 settings = get_settings()
@@ -67,6 +67,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# 业务 HTTP → Jaeger；明确跳过 /health（见 OTelHTTPMiddleware）
+app.add_middleware(OTelHTTPMiddleware)
 
 # 已实现业务路由须在 stub 之前注册
 app.include_router(health_router)

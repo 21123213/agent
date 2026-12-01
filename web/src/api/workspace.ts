@@ -71,7 +71,11 @@ export const uploadWorkspaceFiles = (sessionId: string, files: File[]) => {
   return request.post<any, { session_id: string; items: WorkspaceUploadItem[] }>(
     `/api/workspace/sessions/${sessionId}/upload`,
     fd,
-    { headers: { "Content-Type": "multipart/form-data" } }
+    {
+      headers: { "Content-Type": "multipart/form-data" },
+      // 与知识库上传对齐；默认 30s 大文件经隧道易超时，前端会误报「检查后端是否启动」
+      timeout: 120000,
+    }
   );
 };
 
